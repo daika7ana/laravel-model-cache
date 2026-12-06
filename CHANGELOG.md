@@ -4,6 +4,16 @@ All notable changes to `laravel-model-cache` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `toggle()` on `belongsToMany` / `morphToMany` batches the detach and attach into a single cache flush, gated on actual pivot changes.
+- `existsOr()` / `doesntExistOr()` now read through the cached `exists()` entry.
+
+### Changed
+- `count()` / `sum()` / `max()` / `min()` / `avg()` accept array or `Expression` columns through the cached path; aggregates over raw subquery expressions still bypass.
+- Cache-key fingerprint format changed, so entries written by the previous version miss once after upgrading, then repopulate.
+- Queries with `beforeQuery()` callbacks now bypass the cache, since the callback mutates the SQL after the key is built.
+- Global scopes are applied once per cached read, the cache-tag lookup takes a fast path, reflection lookups are memoized, and debug logging is resolved only when `debug_mode` is on.
+
 ## [1.2.1] - 2026-11-27
 
 ### Changed

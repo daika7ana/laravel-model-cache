@@ -5,11 +5,34 @@ namespace Daika7ana\LaravelModelCache;
 final class ModelCacheDebugger
 {
     /**
+     * Resolve the debugger only when debug mode is enabled.
+     *
+     * Pairing this with the nullsafe operator (`ModelCacheDebugger::ifEnabled()?->debug(...)`)
+     * skips container resolution and argument evaluation when debug mode is off.
+     *
+     * @return object|null Returns ModelCacheDebugger or a bound test spy when enabled.
+     */
+    public static function ifEnabled(): ?object
+    {
+        return self::isDebugModeEnabled()
+            ? resolve(self::class)
+            : null;
+    }
+
+    /**
+     * Determine whether debug/info logging should run.
+     */
+    public static function isDebugModeEnabled(): bool
+    {
+        return (bool) config('model-cache.debug_mode', false);
+    }
+
+    /**
      * Log a debug-level message (gated behind debug_mode).
      */
     public function debug(string $message): void
     {
-        if (! $this->isDebugModeEnabled()) {
+        if (! self::isDebugModeEnabled()) {
             return;
         }
 
@@ -21,7 +44,7 @@ final class ModelCacheDebugger
      */
     public function info(string $message): void
     {
-        if (! $this->isDebugModeEnabled()) {
+        if (! self::isDebugModeEnabled()) {
             return;
         }
 
@@ -52,13 +75,5 @@ final class ModelCacheDebugger
         if (function_exists('logger')) {
             logger()->{$level}($message);
         }
-    }
-
-    /**
-     * Determine whether debug/info logging should run.
-     */
-    private function isDebugModeEnabled(): bool
-    {
-        return (bool) config('model-cache.debug_mode', false);
     }
 }

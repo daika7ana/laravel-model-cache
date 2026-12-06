@@ -198,8 +198,6 @@ trait HasCachedQueries
      */
     protected static function performModelCacheFlush(?string $operation = null): bool
     {
-        $debugger = resolve(ModelCacheDebugger::class);
-
         try {
             $modelClass = static::class;
             $tableName = (new static())->getTable();
@@ -225,11 +223,12 @@ trait HasCachedQueries
             if (method_exists($cache, 'supportsTags') && $cache->supportsTags()) {
                 try {
                     $result = $cache->tags($tags)->flush();
-                    $debugger->info("Cache flushed statically for model: {$modelClass}");
+
+                    ModelCacheDebugger::ifEnabled()?->info("Cache flushed statically for model: {$modelClass}");
 
                     return $result;
                 } catch (\Throwable $e) {
-                    $debugger->error("Error flushing cache with tags for model {$modelClass}: {$e->getMessage()}");
+                    resolve(ModelCacheDebugger::class)->error("Error flushing cache with tags for model {$modelClass}: {$e->getMessage()}");
 
                     // A real flush failure is not a missing-tags store — don't
                     // emit the misleading warning or latch the flag.
@@ -242,13 +241,13 @@ trait HasCachedQueries
             // The condition is identical for every write, so warn once per process.
             if (! self::$warnedMissingTags) {
                 self::$warnedMissingTags = true;
-                $debugger->warning("Cache driver does not support tags. Model cache invalidation requires Redis or Memcached. Skipping flush for model: {$modelClass}");
+                resolve(ModelCacheDebugger::class)->warning("Cache driver does not support tags. Model cache invalidation requires Redis or Memcached. Skipping flush for model: {$modelClass}");
             }
 
             return false;
 
         } catch (\Throwable $e) {
-            $debugger->error('Error in flushCacheStatic for model ' . static::class . ": {$e->getMessage()}");
+            resolve(ModelCacheDebugger::class)->error('Error in flushCacheStatic for model ' . static::class . ": {$e->getMessage()}");
 
             return false;
         }

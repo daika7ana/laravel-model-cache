@@ -52,7 +52,7 @@ class Post extends Model
 }
 ```
 
-> **Tip:** Use `HasCacheableModel` instead to also invalidate the cache on `belongsToMany` attach/detach/sync.
+> **Tip:** Use `HasCacheableModel` instead to also invalidate the cache on `belongsToMany` attach/detach/sync/toggle.
 
 ### 3) Query as usual
 

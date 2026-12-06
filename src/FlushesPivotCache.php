@@ -102,6 +102,35 @@ trait FlushesPivotCache
     }
 
     /**
+     * Toggles a model (or models) from the parent, batching detach + attach
+     * into a single cache flush.
+     *
+     * @param  mixed  $ids
+     * @param  bool  $touch
+     * @return array
+     */
+    public function toggle($ids, $touch = true)
+    {
+        $this->flushSuppressed = true;
+
+        try {
+            $changes = parent::toggle($ids, $touch);
+        } catch (\Throwable $e) {
+            $this->flushCache('toggle');
+
+            throw $e;
+        } finally {
+            $this->flushSuppressed = false;
+        }
+
+        if ($changes['attached'] || $changes['detached']) {
+            $this->flushCache('toggle');
+        }
+
+        return $changes;
+    }
+
+    /**
      * Flush the parent model's cache after a pivot operation.
      *
      * @param  string  $operation
@@ -133,7 +162,7 @@ trait FlushesPivotCache
 
             $this->flushPivotTag();
 
-            resolve(ModelCacheDebugger::class)->info("Cache flushed after {$operation} operation for model: " . get_class($this->parent));
+            ModelCacheDebugger::ifEnabled()?->info("Cache flushed after {$operation} operation for model: " . get_class($this->parent));
         };
 
         HasCachedQueries::deferFlushUntilCommit($connection, $flush);
