@@ -4,6 +4,8 @@ All notable changes to `laravel-model-cache` will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-06
+
 ### Added
 - `toggle()` on `belongsToMany` / `morphToMany` batches the detach and attach into a single cache flush, gated on actual pivot changes.
 - `existsOr()` / `doesntExistOr()` now read through the cached `exists()` entry.
