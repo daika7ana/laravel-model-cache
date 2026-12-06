@@ -2,10 +2,11 @@
 
 namespace Daika7ana\LaravelModelCache;
 
+use Daika7ana\LaravelModelCache\Exceptions\UnfingerprintableEagerLoadException;
 use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Contracts\Database\Query\Expression as ExpressionContract;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
-use Daika7ana\LaravelModelCache\Exceptions\UnfingerprintableEagerLoadException;
 
 class CacheableBuilder extends Builder
 {
@@ -142,6 +143,18 @@ class CacheableBuilder extends Builder
     }
 
     /**
+     * Deep-clone tracked aggregate expressions so applyScopes() cannot mutate the caller.
+     */
+    public function __clone()
+    {
+        parent::__clone();
+
+        if ($this->aggregateSelectExpressions !== null) {
+            $this->aggregateSelectExpressions = clone $this->aggregateSelectExpressions;
+        }
+    }
+
+    /**
      * Touch all of the related models for the relationship.
      *
      * @param  null  $column
@@ -177,17 +190,18 @@ class CacheableBuilder extends Builder
             return $this->getWithoutCache($columns);
         }
 
-        // afterQuery() callbacks at either level mutate the result after the
-        // query runs; caching it would leak the mutation into plain queries.
-        if ($this->hasAfterQueryCallbacks()) {
+        $scoped = $this->applyScopes();
+        $base = $scoped->getQuery();
+
+        if ($this->shouldBypassScopedRead($scoped, $base, true)) {
             return $this->getWithoutCache($columns);
         }
 
         $this->markUncertainForRawColumns($columns);
 
-        $cacheKey = $this->getCacheKey($columns);
-        $cacheTags = $this->getCacheTags();
-        $minutes = $this->effectiveCacheMinutes();
+        $cacheKey = $this->buildCacheKeyForScoped($scoped, $base, $columns);
+        $cacheTags = $this->getCacheTags($base);
+        $minutes = $this->effectiveCacheMinutes($scoped);
 
         if ($this->shouldBypassCache($minutes)) {
             return $this->getWithoutCache($columns);
@@ -206,9 +220,7 @@ class CacheableBuilder extends Builder
                 return $result;
             }, $cacheTags);
         } catch (\Throwable $e) {
-            if (config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->error("Cache read failed, bypassing cache: {$e->getMessage()}");
-            }
+            ModelCacheDebugger::ifEnabled()?->error("Cache read failed, bypassing cache: {$e->getMessage()}");
 
             return $this->getWithoutCache($columns);
         }
@@ -253,64 +265,9 @@ class CacheableBuilder extends Builder
      */
     public function getCacheKey($columns = ['*'], bool $withEagerLoads = true): string
     {
-        // This is the prefix defined in our package config
-        $configPrefix = $this->cachePrefix ?? config('model-cache.cache_key_prefix', 'model_cache_');
+        $scoped = $this->applyScopes();
 
-        // Fresh evaluation: a previous key computation must not leave a stale
-        // uncacheable verdict behind for this builder.
-        $this->eagerLoadUnfingerprintable = false;
-        $this->cacheKeyUnfingerprintable = false;
-        $this->hasMorphDependency = false;
-        $this->eagerDependencyTables = [];
-        $this->eagerDependencyModels = [];
-        $this->eagerDependenciesResolved = false;
-
-        // The base query itself may hide a subquery in a raw column/where/order.
-        $this->markUncertainForRawSelect($this->toBase());
-
-        // Key off the connection the query actually runs on. getConnection() is
-        // in Eloquent's $passthru, so this is the same Connection (11–13) but
-        // avoids the far slower model->getConnection() path.
-        $connection = $this->getQuery()->getConnection();
-
-        // Create unique components for our key
-        $keyComponents = [
-            $configPrefix,
-            get_class($this->model),
-            $connection->getName(),
-            $connection->getDatabaseName(),
-            // Name + database are not unique across hosts (multi-tenant swaps
-            // the host but often keeps both). Include the endpoint so two
-            // tenants on different servers can't share one cache entry.
-            $connection->getConfig('host'),
-            $connection->getConfig('url'),
-            $connection->getConfig('port'),
-            $this->model->getTable(),
-            $this->toSql(),
-            $this->bindingsFingerprint(),
-            $this->columnsFingerprint($columns),
-            config('model-cache.include_locale_in_key', false) ? app()->getLocale() : null,
-        ];
-
-        // Include eager loaded relationships, including any `with()` constraint
-        // closures, so two differently-constrained eager loads cannot collide.
-        if ($withEagerLoads && count($this->eagerLoad) > 0) {
-            $keyComponents[] = 'with:' . $this->eagerLoadFingerprint();
-        }
-
-        $this->eagerDependenciesResolved = true;
-
-        // serialize() (not implode) so a component can never forge the separator
-        // and produce the same concatenation as a different component list.
-        $uniqueKey = $this->hashIdentifier(serialize($keyComponents));
-
-        // Add debug logging if enabled
-        if (config('model-cache.debug_mode', false)) {
-            resolve(ModelCacheDebugger::class)->debug("Generated cache key: {$uniqueKey} for query: {$this->toSql()} with " . count($this->getBindings()) . ' bindings and relations: ' . json_encode(array_keys($this->eagerLoad)));
-        }
-
-        // Return only the unique hash - Laravel will handle adding its own prefix
-        return $uniqueKey;
+        return $this->buildCacheKeyForScoped($scoped, $scoped->getQuery(), $columns, $withEagerLoads);
     }
 
     /**
@@ -390,8 +347,15 @@ class CacheableBuilder extends Builder
      */
     public function paginateFromCache($perPage = null, $columns = ['*'], $pageName = 'page', $page = null, $total = null)
     {
-        if ($this->shouldReadFromDatabase() || $this->hasAfterQueryCallbacks()) {
+        if ($this->shouldReadFromDatabase()) {
             return parent::paginate($perPage, $columns, $pageName, $page, $total);
+        }
+
+        $scoped = $this->applyScopes();
+        $base = $scoped->getQuery();
+
+        if ($this->shouldBypassScopedRead($scoped, $base, true)) {
+            return $this->paginateWithoutInnerCache($perPage, $columns, $pageName, $page, $total);
         }
 
         $this->markUncertainForRawColumns($columns);
@@ -405,7 +369,7 @@ class CacheableBuilder extends Builder
             $perPage,
             $pageName,
             $page,
-            $this->columnsFingerprint($columns),
+            $columns,
             // The rendered paginator embeds its path, so the key must too.
             \Illuminate\Pagination\Paginator::resolveCurrentPath(),
         ];
@@ -415,9 +379,9 @@ class CacheableBuilder extends Builder
             $keyComponents[] = $total;
         }
 
-        $cacheKey = $this->getCacheKey($keyComponents);
-        $cacheTags = $this->getCacheTags();
-        $minutes = $this->effectiveCacheMinutes();
+        $cacheKey = $this->buildCacheKeyForScoped($scoped, $base, $keyComponents);
+        $cacheTags = $this->getCacheTags($base);
+        $minutes = $this->effectiveCacheMinutes($scoped);
 
         if ($this->shouldBypassCache($minutes)) {
             return $this->paginateWithoutInnerCache($perPage, $columns, $pageName, $page, $total);
@@ -436,9 +400,7 @@ class CacheableBuilder extends Builder
         try {
             return $this->rememberWithLock($cacheKey, $minutes * 60, $callback, $cacheTags);
         } catch (\Throwable $e) {
-            if (config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->error("Cache read failed for paginate, bypassing cache: {$e->getMessage()}");
-            }
+            ModelCacheDebugger::ifEnabled()?->error("Cache read failed for paginate, bypassing cache: {$e->getMessage()}");
 
             return $callback();
         }
@@ -524,7 +486,7 @@ class CacheableBuilder extends Builder
      */
     public function countFromCache($columns = '*'): int
     {
-        return $this->aggregateFromCache('count', is_array($columns) ? implode(',', $columns) : $columns);
+        return $this->aggregateFromCache('count', $columns);
     }
 
     /**
@@ -580,7 +542,14 @@ class CacheableBuilder extends Builder
      */
     public function pluckFromCache($column, $key = null)
     {
-        if ($this->shouldReadFromDatabase() || $this->hasAfterQueryCallbacks()) {
+        if ($this->shouldReadFromDatabase()) {
+            return parent::pluck($column, $key);
+        }
+
+        $scoped = $this->applyScopes();
+        $base = $scoped->getQuery();
+
+        if ($this->shouldBypassScopedRead($scoped, $base, true)) {
             return parent::pluck($column, $key);
         }
 
@@ -588,9 +557,9 @@ class CacheableBuilder extends Builder
 
         // pluck() selects on a clone of the base query, so the column is absent
         // from toSql(). Fingerprint it explicitly to avoid colliding key/values.
-        $cacheKey = $this->getCacheKey(['pluck', $column, $key], false);
-        $cacheTags = $this->getCacheTags();
-        $minutes = $this->effectiveCacheMinutes();
+        $cacheKey = $this->buildCacheKeyForScoped($scoped, $base, ['pluck', $column, $key], false);
+        $cacheTags = $this->getCacheTags($base);
+        $minutes = $this->effectiveCacheMinutes($scoped);
 
         if ($this->shouldBypassCache($minutes)) {
             return parent::pluck($column, $key);
@@ -601,9 +570,7 @@ class CacheableBuilder extends Builder
         try {
             return $this->rememberWithLock($cacheKey, $minutes * 60, $callback, $cacheTags);
         } catch (\Throwable $e) {
-            if (config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->error("Cache read failed for pluck, bypassing cache: {$e->getMessage()}");
-            }
+            ModelCacheDebugger::ifEnabled()?->error("Cache read failed for pluck, bypassing cache: {$e->getMessage()}");
 
             return $callback();
         }
@@ -631,11 +598,18 @@ class CacheableBuilder extends Builder
             return parent::exists();
         }
 
+        $scoped = $this->applyScopes();
+        $base = $scoped->getQuery();
+
+        if ($this->shouldBypassScopedRead($scoped, $base, false)) {
+            return parent::exists();
+        }
+
         // exists() uses the same base SQL as get(), so fingerprint a marker that
         // keeps its boolean entry from colliding with a collection key.
-        $cacheKey = $this->getCacheKey(['exists'], false);
-        $cacheTags = $this->getCacheTags();
-        $minutes = $this->effectiveCacheMinutes();
+        $cacheKey = $this->buildCacheKeyForScoped($scoped, $base, ['exists'], false);
+        $cacheTags = $this->getCacheTags($base);
+        $minutes = $this->effectiveCacheMinutes($scoped);
 
         if ($this->shouldBypassCache($minutes)) {
             return parent::exists();
@@ -646,9 +620,7 @@ class CacheableBuilder extends Builder
         try {
             return $this->rememberWithLock($cacheKey, $minutes * 60, $callback, $cacheTags);
         } catch (\Throwable $e) {
-            if (config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->error("Cache read failed for exists, bypassing cache: {$e->getMessage()}");
-            }
+            ModelCacheDebugger::ifEnabled()?->error("Cache read failed for exists, bypassing cache: {$e->getMessage()}");
 
             return $callback();
         }
@@ -662,6 +634,26 @@ class CacheableBuilder extends Builder
     public function doesntExist()
     {
         return ! $this->exists();
+    }
+
+    /**
+     * Execute the given callback if no rows exist for the query, reusing the cached exists() entry.
+     *
+     * @return mixed
+     */
+    public function existsOr(\Closure $callback)
+    {
+        return $this->exists() ? true : $callback();
+    }
+
+    /**
+     * Execute the given callback if rows exist for the query, reusing the cached exists() entry.
+     *
+     * @return mixed
+     */
+    public function doesntExistOr(\Closure $callback)
+    {
+        return $this->doesntExist() ? true : $callback();
     }
 
     /**
@@ -985,6 +977,82 @@ class CacheableBuilder extends Builder
     }
 
     /**
+     * Build a unique cache key from an already-scoped builder and its base query.
+     *
+     * @param  array  $columns
+     */
+    protected function buildCacheKeyForScoped(
+        self $scoped,
+        \Illuminate\Database\Query\Builder $base,
+        $columns = ['*'],
+        bool $withEagerLoads = true,
+    ): string {
+        // This is the prefix defined in our package config
+        $configPrefix = $this->cachePrefix ?? config('model-cache.cache_key_prefix', 'model_cache_');
+
+        // Fresh evaluation: a previous key computation must not leave a stale
+        // uncacheable verdict behind for this builder.
+        $this->eagerLoadUnfingerprintable = false;
+        $this->cacheKeyUnfingerprintable = false;
+        $this->hasMorphDependency = false;
+        $this->eagerDependencyTables = [];
+        $this->eagerDependencyModels = [];
+        $this->eagerDependenciesResolved = false;
+
+        if ($scoped !== $this) {
+            $this->queryDependencyTables = $scoped->queryDependencyTables;
+            $this->aggregateDependencyModels = $scoped->aggregateDependencyModels;
+            $this->queryDependencyUncertain = $this->queryDependencyUncertain || $scoped->queryDependencyUncertain;
+        }
+
+        // The base query itself may hide a subquery in a raw column/where/order.
+        $this->markUncertainForRawSelect($base, $scoped->aggregateSelectExpressions);
+
+        $connection = $base->getConnection();
+        $connectionConfig = $connection->getConfig();
+        $sql = $base->toSql();
+        $bindings = $base->getBindings();
+        $eagerLoads = $scoped->getEagerLoads();
+
+        // Create unique components for our key
+        $keyComponents = [
+            $configPrefix,
+            get_class($this->model),
+            $connection->getName(),
+            $connection->getDatabaseName(),
+            // Name + database are not unique across hosts (multi-tenant swaps
+            // the host but often keeps both). Include the endpoint so two
+            // tenants on different servers can't share one cache entry.
+            $connectionConfig['host'] ?? null,
+            $connectionConfig['url'] ?? null,
+            $connectionConfig['port'] ?? null,
+            $this->model->getTable(),
+            $sql,
+            $this->bindingsFingerprint($bindings),
+            $this->columnsFingerprint($columns),
+            config('model-cache.include_locale_in_key', false) ? app()->getLocale() : null,
+        ];
+
+        // Include eager loaded relationships, including any `with()` constraint
+        // closures, so two differently-constrained eager loads cannot collide.
+        if ($withEagerLoads && count($eagerLoads) > 0) {
+            $keyComponents[] = 'with:' . $this->eagerLoadFingerprint($scoped);
+        }
+
+        $this->eagerDependenciesResolved = true;
+
+        // serialize() (not implode) so a component can never forge the separator
+        // and produce the same concatenation as a different component list.
+        $uniqueKey = $this->hashIdentifier(serialize($keyComponents));
+
+        // Add debug logging if enabled
+        ModelCacheDebugger::ifEnabled()?->debug("Generated cache key: {$uniqueKey} for query: {$sql} with " . count($bindings) . ' bindings and relations: ' . json_encode(array_keys($eagerLoads)));
+
+        // Return only the unique hash - Laravel will handle adding its own prefix
+        return $uniqueKey;
+    }
+
+    /**
      * Snapshot the raw select expressions on the base query.
      *
      * @return \SplObjectStorage<int, \Illuminate\Database\Query\Expression>
@@ -994,7 +1062,7 @@ class CacheableBuilder extends Builder
         $expressions = new \SplObjectStorage();
 
         foreach ((array) ($this->query->columns ?? []) as $column) {
-            if ($column instanceof \Illuminate\Database\Query\Expression) {
+            if ($column instanceof ExpressionContract) {
                 $expressions->offsetSet($column);
             }
         }
@@ -1011,6 +1079,7 @@ class CacheableBuilder extends Builder
     protected function performQueryCacheFlush($columns = ['*']): bool
     {
         try {
+            $debugger = ModelCacheDebugger::ifEnabled();
             $cacheKey = $this->getCacheKey($columns);
             $cache = $this->getCacheDriver();
             // Storage entries live under the full tag namespace; the flush must
@@ -1019,9 +1088,7 @@ class CacheableBuilder extends Builder
             $flushTags = $this->getModelFlushTags();
             $tagged = $cacheTags && $this->supportsTags($cache);
 
-            if (config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->info("Flushing specific query cache: {$cacheKey}");
-            }
+            $debugger?->info("Flushing specific query cache: {$cacheKey}");
 
             // Tagged stores scope the entry under the tag namespace, so the
             // specific-key forget must use the same tag set it was written with.
@@ -1029,21 +1096,17 @@ class CacheableBuilder extends Builder
                 ? $cache->tags($cacheTags)->forget($cacheKey)
                 : $cache->forget($cacheKey);
 
-            if ($result && config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->debug("Successfully removed specific cache key: {$cacheKey}");
+            if ($result) {
+                $debugger?->debug("Successfully removed specific cache key: {$cacheKey}");
             }
 
             if ($tagged) {
                 try {
                     $cache->tags($flushTags)->flush();
                     $result = true;
-                    if (config('model-cache.debug_mode', false)) {
-                        resolve(ModelCacheDebugger::class)->debug('Successfully flushed cache using tags for model: ' . get_class($this->model));
-                    }
+                    $debugger?->debug('Successfully flushed cache using tags for model: ' . get_class($this->model));
                 } catch (\Throwable $e) {
-                    if (config('model-cache.debug_mode', false)) {
-                        resolve(ModelCacheDebugger::class)->debug("Could not flush by tags: {$e->getMessage()}");
-                    }
+                    $debugger?->debug("Could not flush by tags: {$e->getMessage()}");
                 }
             }
 
@@ -1062,21 +1125,22 @@ class CacheableBuilder extends Builder
     {
         $this->resultUncacheable = false;
 
+        $debugger = ModelCacheDebugger::ifEnabled();
         $driver = $this->getCacheDriver();
-        $tagged = $cacheTags && $this->supportsTags($driver);
+        $taggedStore = $cacheTags && $this->supportsTags($driver)
+            ? $driver->tags($cacheTags)
+            : null;
 
         // Values are stored as a single-element array so a cached null (an
         // empty-set aggregate) stays distinguishable from a miss: Repository::get()
         // returns null for both. Returns [true, value] on hit, [false, null] otherwise.
-        $read = function () use ($driver, $tagged, $cacheTags, $cacheKey) {
+        $read = function () use ($driver, $taggedStore, $cacheKey, $debugger) {
             try {
-                $cached = $tagged
-                    ? $driver->tags($cacheTags)->get($cacheKey)
+                $cached = $taggedStore
+                    ? $taggedStore->get($cacheKey)
                     : $driver->get($cacheKey);
             } catch (\Throwable $e) {
-                if (config('model-cache.debug_mode', false)) {
-                    resolve(ModelCacheDebugger::class)->error("Cache read failed, bypassing cache: {$e->getMessage()}");
-                }
+                $debugger?->error("Cache read failed, bypassing cache: {$e->getMessage()}");
 
                 return [false, null];
             }
@@ -1092,20 +1156,20 @@ class CacheableBuilder extends Builder
         // Captured lazily so cache hits — the common path — pay no extra reads.
         $namespace = null;
         $namespaceCaptured = false;
-        $captureNamespace = function () use ($driver, $tagged, $cacheTags, &$namespace, &$namespaceCaptured) {
-            if ($namespaceCaptured || ! $tagged) {
+        $captureNamespace = function () use ($taggedStore, &$namespace, &$namespaceCaptured) {
+            if ($namespaceCaptured || $taggedStore === null) {
                 return;
             }
             $namespaceCaptured = true;
 
             try {
-                $namespace = $driver->tags($cacheTags)->taggedItemKey('');
+                $namespace = $taggedStore->taggedItemKey('');
             } catch (\Throwable $e) {
                 $namespace = null;
             }
         };
 
-        $write = function ($result) use ($driver, $tagged, $cacheTags, $cacheKey, $seconds, &$namespace) {
+        $write = function ($result) use ($driver, $taggedStore, $cacheKey, $seconds, &$namespace, $debugger) {
             if ($this->resultUncacheable) {
                 return;
             }
@@ -1113,33 +1177,31 @@ class CacheableBuilder extends Builder
             try {
                 // A namespace change means a flush ran during our query; writing
                 // now would plant a stale value in the fresh namespace.
-                if ($namespace !== null && $namespace !== $driver->tags($cacheTags)->taggedItemKey('')) {
+                if ($namespace !== null && $namespace !== $taggedStore->taggedItemKey('')) {
                     return;
                 }
 
                 $value = [$result];
-                $tagged
-                    ? $driver->tags($cacheTags)->put($cacheKey, $value, $seconds)
+                $taggedStore
+                    ? $taggedStore->put($cacheKey, $value, $seconds)
                     : $driver->put($cacheKey, $value, $seconds);
             } catch (\Throwable $e) {
                 // A failed write must not re-run the query: the computed result
                 // is still correct for this request.
-                if (config('model-cache.debug_mode', false)) {
-                    resolve(ModelCacheDebugger::class)->error("Cache write failed for key {$cacheKey}: {$e->getMessage()}");
-                }
+                $debugger?->error("Cache write failed for key {$cacheKey}: {$e->getMessage()}");
             }
         };
 
         if (! config('model-cache.use_cache_locks', false)) {
             [$hit, $value] = $read();
             if ($hit) {
-                resolve(ModelCacheDebugger::class)->debug("Cache hit for key: {$cacheKey}");
+                $debugger?->debug("Cache hit for key: {$cacheKey}");
 
                 return $value;
             }
 
             $captureNamespace();
-            resolve(ModelCacheDebugger::class)->debug("Cache miss, executing query for key: {$cacheKey}");
+            $debugger?->debug("Cache miss, executing query for key: {$cacheKey}");
             $result = $callback();
             $write($result);
 
@@ -1151,7 +1213,7 @@ class CacheableBuilder extends Builder
 
         [$hit, $value] = $read();
         if ($hit) {
-            resolve(ModelCacheDebugger::class)->debug("Cache hit for key: {$cacheKey}");
+            $debugger?->debug("Cache hit for key: {$cacheKey}");
 
             return $value;
         }
@@ -1160,7 +1222,7 @@ class CacheableBuilder extends Builder
 
         if ($lock->get()) {
             $captureNamespace();
-            resolve(ModelCacheDebugger::class)->debug("Cache miss, executing query for key: {$cacheKey}");
+            $debugger?->debug("Cache miss, executing query for key: {$cacheKey}");
 
             try {
                 $result = $callback();
@@ -1185,13 +1247,13 @@ class CacheableBuilder extends Builder
 
             [$hit, $value] = $read();
             if ($hit) {
-                resolve(ModelCacheDebugger::class)->debug("Cache hit for key: {$cacheKey}");
+                $debugger?->debug("Cache hit for key: {$cacheKey}");
 
                 return $value;
             }
         }
 
-        resolve(ModelCacheDebugger::class)->debug("Cache miss, executing query for key: {$cacheKey}");
+        $debugger?->debug("Cache miss, executing query for key: {$cacheKey}");
 
         return $callback();
     }
@@ -1219,11 +1281,56 @@ class CacheableBuilder extends Builder
             return true;
         }
 
-        if (isset($this->cacheMinutes) && $this->cacheMinutes === 0) {
+        if (isset($this->cacheMinutes) && $this->cacheMinutes <= 0) {
             return true;
         }
 
-        return $this->shouldHitDatabase();
+        if (empty($this->scopes)
+            && ! isset($this->cacheMinutes)
+            && (int) config('model-cache.cache_duration', 60) <= 0) {
+            return true;
+        }
+
+        if ($this->shouldHitDatabase()) {
+            return true;
+        }
+
+        return ! $this->cacheDriverSupportsTags();
+    }
+
+    /**
+     * Whether a scoped builder must bypass caching before key/tag work runs.
+     */
+    protected function shouldBypassScopedRead(
+        self $scoped,
+        \Illuminate\Database\Query\Builder $base,
+        bool $checkEloquentAfterQuery,
+    ): bool {
+        if ($scoped->cacheMinutes !== null && $scoped->cacheMinutes <= 0) {
+            return true;
+        }
+
+        if ($base->lock !== null || ! empty($base->beforeQueryCallbacks)) {
+            return true;
+        }
+
+        return $checkEloquentAfterQuery
+            ? $this->builderHasAfterQueryCallbacks($scoped)
+            : $this->builderHasAfterQueryCallbacks($base);
+    }
+
+    /**
+     * Check whether the resolved cache driver supports tags, failing open on errors.
+     */
+    protected function cacheDriverSupportsTags(): bool
+    {
+        try {
+            return $this->supportsTags($this->getCacheDriver());
+        } catch (\Throwable $e) {
+            ModelCacheDebugger::ifEnabled()?->error("Cache driver resolution failed, bypassing cache: {$e->getMessage()}");
+
+            return false;
+        }
     }
 
     /**
@@ -1246,22 +1353,31 @@ class CacheableBuilder extends Builder
      * Execute an aggregate query with caching support.
      *
      * @param  string  $method  The aggregate method name (count, sum, min, max, avg)
-     * @param  string  $column  The column to aggregate
+     * @param  string|array|ExpressionContract  $column  The column(s) to aggregate
      * @return mixed
      */
-    protected function aggregateFromCache(string $method, string $column)
+    protected function aggregateFromCache(string $method, $column)
     {
         // Base aggregates run through the base query's get(), which applies
         // base-level afterQuery() callbacks; caching would freeze the mutated
         // value. Eloquent-level callbacks never run on aggregates, so a read
         // registering only those still caches.
-        if ($this->shouldReadFromDatabase() || $this->builderHasAfterQueryCallbacks($this->getQuery())) {
+        if ($this->shouldReadFromDatabase()) {
             return parent::{$method}($column);
         }
 
-        $cacheKey = $this->getCacheKey([$method, $column], false);
-        $cacheTags = $this->getCacheTags();
-        $minutes = $this->effectiveCacheMinutes();
+        $scoped = $this->applyScopes();
+        $base = $scoped->getQuery();
+
+        if ($this->shouldBypassScopedRead($scoped, $base, false)) {
+            return parent::{$method}($column);
+        }
+
+        $this->markUncertainForRawColumns($column);
+
+        $cacheKey = $this->buildCacheKeyForScoped($scoped, $base, [$method, $column], false);
+        $cacheTags = $this->getCacheTags($base);
+        $minutes = $this->effectiveCacheMinutes($scoped);
 
         if ($this->shouldBypassCache($minutes)) {
             return parent::{$method}($column);
@@ -1272,9 +1388,7 @@ class CacheableBuilder extends Builder
         try {
             return $this->rememberWithLock($cacheKey, $minutes * 60, $callback, $cacheTags);
         } catch (\Throwable $e) {
-            if (config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->error("Cache read failed for {$method}, bypassing cache: {$e->getMessage()}");
-            }
+            ModelCacheDebugger::ifEnabled()?->error("Cache read failed for {$method}, bypassing cache: {$e->getMessage()}");
 
             return $callback();
         }
@@ -1304,9 +1418,7 @@ class CacheableBuilder extends Builder
     protected function flushAfter($result, string $operation)
     {
         if ($result) {
-            if (config('model-cache.debug_mode', false)) {
-                resolve(ModelCacheDebugger::class)->info("Flushing cache after `{$operation}` operation for model: " . get_class($this->model));
-            }
+            ModelCacheDebugger::ifEnabled()?->info("Flushing cache after `{$operation}` operation for model: " . get_class($this->model));
 
             $this->flushModelOrQueryCache($operation);
         }
@@ -1374,7 +1486,7 @@ class CacheableBuilder extends Builder
         $bindings = $bindings ?? $this->getBindings();
 
         foreach ($bindings as $binding) {
-            if (is_array($binding) || is_resource($binding) || $binding instanceof \Closure) {
+            if (is_array($binding) || is_resource($binding) || $binding instanceof \Closure || $binding instanceof ExpressionContract) {
                 return $this->losslessFingerprint($bindings);
             }
         }
@@ -1393,6 +1505,26 @@ class CacheableBuilder extends Builder
      */
     protected function columnsFingerprint($columns): string
     {
+        if ($columns === ['*']) {
+            return '*';
+        }
+
+        if (is_array($columns)) {
+            $allScalar = true;
+
+            foreach ($columns as $item) {
+                if (! is_scalar($item) && $item !== null) {
+                    $allScalar = false;
+
+                    break;
+                }
+            }
+
+            if ($allScalar) {
+                return 'fast:' . serialize($columns);
+            }
+        }
+
         return $this->losslessFingerprint($columns);
     }
 
@@ -1437,7 +1569,7 @@ class CacheableBuilder extends Builder
             return 'str:' . serialize($value);
         }
 
-        if ($value instanceof \Illuminate\Database\Query\Expression) {
+        if ($value instanceof ExpressionContract) {
             try {
                 return 'expr:' . serialize((string) $value->getValue($this->getQuery()->getGrammar()));
             } catch (\Throwable $e) {
@@ -1484,32 +1616,20 @@ class CacheableBuilder extends Builder
 
         // A store without tags cannot invalidate what it stores: never cache a
         // read there, or it would serve stale rows for the whole TTL.
-        if (! $this->supportsTags($this->getCacheDriver())) {
+        if (! $this->cacheDriverSupportsTags()) {
             return true;
         }
 
-        if ($minutes !== 0
+        if (($minutes === null || $minutes > 0)
             && ! $this->eagerLoadUnfingerprintable
             && ! $this->queryDependencyUncertain
             && ! $this->cacheKeyUnfingerprintable) {
             return false;
         }
 
-        if (config('model-cache.debug_mode', false)) {
-            resolve(ModelCacheDebugger::class)->debug('Bypassing cache for this query.');
-        }
+        ModelCacheDebugger::ifEnabled()?->debug('Bypassing cache for this query.');
 
         return true;
-    }
-
-    /**
-     * Whether the builder has any afterQuery() callbacks. Both the Eloquent
-     * builder and the base query can register them, and both levels run on
-     * get()/pluck().
-     */
-    protected function hasAfterQueryCallbacks(): bool
-    {
-        return $this->builderHasAfterQueryCallbacks($this);
     }
 
     /**
@@ -1552,15 +1672,33 @@ class CacheableBuilder extends Builder
      * data, so the shortest TTL across the root and every eager-loaded model
      * wins. A related model's $cacheMinutes = 0 disables caching for the root.
      */
-    protected function effectiveCacheMinutes(): int
+    protected function effectiveCacheMinutes(?self $scoped = null): int
     {
-        $minutes = (int) ($this->cacheMinutes ?? config('model-cache.cache_duration', 60));
+        $defaultDuration = null;
+        $baseMinutes = ($scoped !== null && $scoped->cacheMinutes !== null)
+            ? $scoped->cacheMinutes
+            : $this->cacheMinutes;
+        $minutes = (int) ($baseMinutes ?? ($defaultDuration = (int) config('model-cache.cache_duration', 60)));
 
-        foreach (array_merge($this->eagerDependencyModels, $this->aggregateDependencyModels) as $model) {
+        if ($minutes <= 0) {
+            return 0;
+        }
+
+        if ($this->eagerDependencyModels === [] && $this->aggregateDependencyModels === []) {
+            return $minutes;
+        }
+
+        $models = match (true) {
+            $this->eagerDependencyModels === [] => $this->aggregateDependencyModels,
+            $this->aggregateDependencyModels === [] => $this->eagerDependencyModels,
+            default => array_merge($this->eagerDependencyModels, $this->aggregateDependencyModels),
+        };
+
+        foreach ($models as $model) {
             $relatedMinutes = $this->modelCacheMinutes($model)
-                ?? (int) config('model-cache.cache_duration', 60);
+                ?? ($defaultDuration ??= (int) config('model-cache.cache_duration', 60));
 
-            if ($relatedMinutes === 0) {
+            if ($relatedMinutes <= 0) {
                 return 0;
             }
 
@@ -1579,19 +1717,28 @@ class CacheableBuilder extends Builder
             return null;
         }
 
-        try {
-            $property = new \ReflectionProperty($model, 'cacheMinutes');
+        /** @var array<class-string, \ReflectionProperty|false> $properties */
+        static $properties = [];
 
-            if (! $property->isInitialized($model)) {
-                return null;
+        $class = $model::class;
+
+        if (! array_key_exists($class, $properties)) {
+            try {
+                $properties[$class] = new \ReflectionProperty($class, 'cacheMinutes');
+            } catch (\Throwable $e) {
+                $properties[$class] = false;
             }
+        }
 
-            $value = $property->getValue($model);
+        $property = $properties[$class];
 
-            return is_numeric($value) ? (int) $value : null;
-        } catch (\Throwable $e) {
+        if (! $property instanceof \ReflectionProperty || ! $property->isInitialized($model)) {
             return null;
         }
+
+        $value = $property->getValue($model);
+
+        return is_numeric($value) ? (int) $value : null;
     }
 
     /**
@@ -1606,9 +1753,9 @@ class CacheableBuilder extends Builder
      * Constraint closures run on every key/tag computation, including cache hits,
      * so they must be side-effect free and should not query.
      */
-    protected function eagerLoadFingerprint(): string
+    protected function eagerLoadFingerprint(?self $builder = null): string
     {
-        $fingerprints = $this->fingerprintEagerLoads($this);
+        $fingerprints = $this->fingerprintEagerLoads($builder ?? $this);
 
         // Eager-load insertion order must not change the key.
         ksort($fingerprints);
@@ -1831,14 +1978,10 @@ class CacheableBuilder extends Builder
 
             $base = $scoped->getQuery();
 
-            // A non-CacheableBuilder target cannot record withCount()/selectSub
-            // dependencies. Any raw select expression may hide one, so bypass.
-            if (! $query instanceof self) {
-                $this->markUncertainForRawSelect($scoped);
+            $this->markUncertainForRawSelect($scoped, $scoped instanceof self ? $scoped->aggregateSelectExpressions : null);
 
-                if ($this->queryDependencyUncertain) {
-                    return null;
-                }
+            if ($this->queryDependencyUncertain) {
+                return null;
             }
 
             $this->queryDependencyTables = array_merge(
@@ -1879,12 +2022,24 @@ class CacheableBuilder extends Builder
             return;
         }
 
-        try {
-            $reflection = new \ReflectionProperty($relation, 'macroBuffer');
-            $macros = $reflection->getValue($relation);
-        } catch (\Throwable $e) {
+        /** @var array<class-string, \ReflectionProperty|false> $properties */
+        static $properties = [];
+
+        $class = $relation::class;
+
+        if (! array_key_exists($class, $properties)) {
+            try {
+                $properties[$class] = new \ReflectionProperty($class, 'macroBuffer');
+            } catch (\Throwable $e) {
+                $properties[$class] = false;
+            }
+        }
+
+        if (! $properties[$class] instanceof \ReflectionProperty) {
             return;
         }
+
+        $macros = $properties[$class]->getValue($relation);
 
         foreach ((array) $macros as $macro) {
             if (is_array($macro) && isset($macro['method']) && is_string($macro['method'])) {
@@ -1905,15 +2060,32 @@ class CacheableBuilder extends Builder
         }
 
         $visited = new \SplObjectStorage();
+        $mappedTypes = [];
+
+        foreach (\Illuminate\Database\Eloquent\Relations\Relation::morphMap() as $alias => $class) {
+            $mappedTypes[(string) $alias] = true;
+            $mappedTypes[(string) $class] = true;
+        }
+
+        $relationMorphColumns = [];
 
         if ($result instanceof \Illuminate\Database\Eloquent\Model) {
-            return $this->modelHasUnmappedMorphType($result, $visited);
+            return static::class === self::class
+                ? $this->checkModelUnmappedMorphType($result, $visited, $relationMorphColumns, $mappedTypes)
+                : $this->modelHasUnmappedMorphType($result, $visited);
         }
 
         if (is_iterable($result)) {
             foreach ($result as $model) {
-                if ($model instanceof \Illuminate\Database\Eloquent\Model
-                    && $this->modelHasUnmappedMorphType($model, $visited)) {
+                if (! $model instanceof \Illuminate\Database\Eloquent\Model) {
+                    continue;
+                }
+
+                $unmapped = static::class === self::class
+                    ? $this->checkModelUnmappedMorphType($model, $visited, $relationMorphColumns, $mappedTypes)
+                    : $this->modelHasUnmappedMorphType($model, $visited);
+
+                if ($unmapped) {
                     return true;
                 }
             }
@@ -1927,37 +2099,79 @@ class CacheableBuilder extends Builder
      */
     protected function modelHasUnmappedMorphType($model, \SplObjectStorage $visited): bool
     {
+        $mappedTypes = [];
+
+        foreach (\Illuminate\Database\Eloquent\Relations\Relation::morphMap() as $alias => $class) {
+            $mappedTypes[(string) $alias] = true;
+            $mappedTypes[(string) $class] = true;
+        }
+
+        $relationMorphColumns = [];
+
+        return $this->checkModelUnmappedMorphType($model, $visited, $relationMorphColumns, $mappedTypes);
+    }
+
+    /**
+     * Recursively check loaded relations for an unmapped morph type using
+     * pre-indexed morph-map types and deduplicated relation lookups.
+     *
+     * @param  array<string, string|false>  $relationMorphColumns
+     * @param  array<string, true>  $mappedTypes
+     */
+    protected function checkModelUnmappedMorphType(
+        $model,
+        \SplObjectStorage $visited,
+        array &$relationMorphColumns,
+        array $mappedTypes,
+    ): bool {
         if ($visited->offsetExists($model)) {
             return false;
         }
 
         $visited->offsetSet($model);
+        $modelClass = $model::class;
 
         foreach ($model->getRelations() as $name => $related) {
             // Pivot data is stored as a relation but is not a relationship method.
-            if ($name === 'pivot' || ! method_exists($model, $name)) {
+            if ($name === 'pivot') {
                 continue;
             }
 
-            try {
-                $relation = $model->{$name}();
-            } catch (\Throwable $e) {
-                return true;
+            $cacheKey = $modelClass . "\0" . $name;
+
+            if (! array_key_exists($cacheKey, $relationMorphColumns)) {
+                if (! $model->isRelation($name)) {
+                    $relationMorphColumns[$cacheKey] = false;
+                } else {
+                    try {
+                        $relation = \Illuminate\Database\Eloquent\Relations\Relation::noConstraints(
+                            fn() => $model->{$name}(),
+                        );
+
+                        $relationMorphColumns[$cacheKey] = $relation instanceof \Illuminate\Database\Eloquent\Relations\MorphTo
+                            ? $relation->getMorphType()
+                            : false;
+                    } catch (\Throwable $e) {
+                        return true;
+                    }
+                }
             }
 
             // Check the type even when the relation value is null: an unmapped
             // type still has no tag/TTL entry, so its future target could not
             // invalidate this snapshot.
-            if ($relation instanceof \Illuminate\Database\Eloquent\Relations\MorphTo) {
-                $type = $model->getAttribute($relation->getMorphType());
+            $morphColumn = $relationMorphColumns[$cacheKey];
 
-                if ($type && ! $this->morphTypeIsMapped((string) $type)) {
+            if ($morphColumn !== false) {
+                $type = $model->getAttribute($morphColumn);
+
+                if ($type && ! isset($mappedTypes[(string) $type])) {
                     return true;
                 }
             }
 
             if ($related instanceof \Illuminate\Database\Eloquent\Model) {
-                if ($this->modelHasUnmappedMorphType($related, $visited)) {
+                if ($this->checkModelUnmappedMorphType($related, $visited, $relationMorphColumns, $mappedTypes)) {
                     return true;
                 }
 
@@ -1970,23 +2184,13 @@ class CacheableBuilder extends Builder
 
             foreach ($related as $item) {
                 if ($item instanceof \Illuminate\Database\Eloquent\Model
-                    && $this->modelHasUnmappedMorphType($item, $visited)) {
+                    && $this->checkModelUnmappedMorphType($item, $visited, $relationMorphColumns, $mappedTypes)) {
                     return true;
                 }
             }
         }
 
         return false;
-    }
-
-    /**
-     * Whether a stored morph type is covered by the morph map.
-     */
-    protected function morphTypeIsMapped(string $type): bool
-    {
-        $map = \Illuminate\Database\Eloquent\Relations\Relation::morphMap();
-
-        return array_key_exists($type, $map) || in_array($type, $map, true);
     }
 
     /**
@@ -1998,14 +2202,26 @@ class CacheableBuilder extends Builder
             return null;
         }
 
-        try {
-            $reflection = new \ReflectionProperty($relation, $property);
-            $values = $reflection->getValue($relation);
+        /** @var array<string, \ReflectionProperty|false> $properties */
+        static $properties = [];
 
-            return is_array($values) ? ($values[$class] ?? null) : null;
-        } catch (\Throwable $e) {
+        $cacheKey = $relation::class . "\0" . $property;
+
+        if (! array_key_exists($cacheKey, $properties)) {
+            try {
+                $properties[$cacheKey] = new \ReflectionProperty($relation::class, $property);
+            } catch (\Throwable $e) {
+                $properties[$cacheKey] = false;
+            }
+        }
+
+        if (! $properties[$cacheKey] instanceof \ReflectionProperty) {
             return null;
         }
+
+        $values = $properties[$cacheKey]->getValue($relation);
+
+        return is_array($values) ? ($values[$class] ?? null) : null;
     }
 
     /**
@@ -2048,7 +2264,7 @@ class CacheableBuilder extends Builder
      * A plain Eloquent builder cannot record withCount()/selectSub dependencies.
      * Any raw select expression may hide one, so mark the query uncacheable.
      */
-    protected function markUncertainForRawSelect($builder): void
+    protected function markUncertainForRawSelect($builder, ?\SplObjectStorage $tracked = null): void
     {
         $query = $builder instanceof \Illuminate\Database\Eloquent\Builder
             ? $builder->getQuery()
@@ -2058,7 +2274,7 @@ class CacheableBuilder extends Builder
             return;
         }
 
-        $tracked = $this->aggregateSelectExpressions;
+        $tracked ??= $this->aggregateSelectExpressions;
 
         $this->markUncertainInQuery($query, $tracked, 0);
     }
@@ -2077,73 +2293,162 @@ class CacheableBuilder extends Builder
             return;
         }
 
-        foreach ((array) ($query->columns ?? []) as $column) {
-            if ($column instanceof \Illuminate\Database\Query\Expression
-                && $tracked !== null
-                && $tracked->offsetExists($column)) {
+        if (! empty($query->beforeQueryCallbacks) && $this->hasCustomBeforeQueryCallbacks((array) $query->beforeQueryCallbacks)) {
+            $this->queryDependencyUncertain = true;
+
+            return;
+        }
+
+        if (! empty($query->columns) && $query->columns !== ['*']) {
+            foreach ((array) $query->columns as $column) {
+                if ($column instanceof ExpressionContract
+                    && $tracked !== null
+                    && $tracked->offsetExists($column)) {
+                    continue;
+                }
+
+                if ($this->rawSqlContainsSelect($column, $query)) {
+                    $this->queryDependencyUncertain = true;
+
+                    return;
+                }
+            }
+        }
+
+        if (! empty($query->wheres)) {
+            $this->markUncertainInClauses((array) $query->wheres, $query, $tracked, $depth);
+
+            if ($this->queryDependencyUncertain) {
+                return;
+            }
+        }
+
+        if (! empty($query->havings)) {
+            $this->markUncertainInClauses((array) $query->havings, $query, $tracked, $depth);
+
+            if ($this->queryDependencyUncertain) {
+                return;
+            }
+        }
+
+        if (! empty($query->orders) && $this->hasUncertainOrder((array) $query->orders, $query)) {
+            $this->queryDependencyUncertain = true;
+
+            return;
+        }
+
+        if (! empty($query->unionOrders) && $this->hasUncertainOrder((array) $query->unionOrders, $query)) {
+            $this->queryDependencyUncertain = true;
+
+            return;
+        }
+
+        if (! empty($query->groups)) {
+            foreach ((array) $query->groups as $group) {
+                if ($this->rawSqlContainsSelect($group, $query)) {
+                    $this->queryDependencyUncertain = true;
+
+                    return;
+                }
+            }
+        }
+
+        if (! empty($query->joins)) {
+            foreach ((array) $query->joins as $join) {
+                $wheres = is_array($join) ? ($join['wheres'] ?? []) : ($join->wheres ?? []);
+
+                if (! empty($wheres)) {
+                    $this->markUncertainInClauses((array) $wheres, $query, $tracked, $depth);
+
+                    if ($this->queryDependencyUncertain) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if (! empty($query->unions)) {
+            foreach ((array) $query->unions as $union) {
+                $nested = is_array($union) ? ($union['query'] ?? null) : null;
+
+                if ($nested instanceof \Illuminate\Database\Eloquent\Builder) {
+                    $nested = $nested->getQuery();
+                }
+
+                if ($nested instanceof \Illuminate\Database\Query\Builder) {
+                    $this->markUncertainInQuery($nested, $tracked, $depth + 1);
+                }
+
+                if ($this->queryDependencyUncertain) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether any beforeQuery() callback is user-defined rather than Laravel's
+     * internal CanBeOneOfMany joinSub hook.
+     *
+     * @param  array<int, mixed>  $callbacks
+     */
+    protected function hasCustomBeforeQueryCallbacks(array $callbacks): bool
+    {
+        foreach ($callbacks as $callback) {
+            if (! $callback instanceof \Closure) {
+                return true;
+            }
+
+            $scopeClass = (new \ReflectionFunction($callback))->getClosureScopeClass()?->getName();
+
+            if ($scopeClass !== \Illuminate\Database\Eloquent\Relations\HasOne::class
+                && $scopeClass !== \Illuminate\Database\Eloquent\Relations\MorphOne::class
+                && $scopeClass !== \Illuminate\Database\Eloquent\Relations\Concerns\CanBeOneOfMany::class) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Check whether any order clause contains a raw subquery or random ordering.
+     *
+     * @param  array<int, mixed>  $orders
+     * @param  mixed  $query
+     */
+    protected function hasUncertainOrder(array $orders, $query): bool
+    {
+        foreach ($orders as $order) {
+            if (! is_array($order)) {
                 continue;
             }
 
-            if ($this->rawSqlContainsSelect($column, $query)) {
-                $this->queryDependencyUncertain = true;
-
-                return;
-            }
-        }
-
-        $this->markUncertainInClauses((array) ($query->wheres ?? []), $query, $tracked, $depth);
-
-        if ($this->queryDependencyUncertain) {
-            return;
-        }
-
-        $this->markUncertainInClauses((array) ($query->havings ?? []), $query, $tracked, $depth);
-
-        if ($this->queryDependencyUncertain) {
-            return;
-        }
-
-        foreach ((array) ($query->orders ?? []) as $order) {
             if ($this->rawSqlContainsSelect($order['column'] ?? null, $query)) {
-                $this->queryDependencyUncertain = true;
+                return true;
+            }
 
-                return;
+            if (isset($order['sql'])) {
+                if ($this->rawSqlContainsSelect($order['sql'], $query)) {
+                    return true;
+                }
+
+                if (is_string($order['sql']) && $this->isRandomOrderSql($order['sql'])) {
+                    return true;
+                }
             }
         }
 
-        foreach ((array) ($query->groups ?? []) as $group) {
-            if ($this->rawSqlContainsSelect($group, $query)) {
-                $this->queryDependencyUncertain = true;
+        return false;
+    }
 
-                return;
-            }
-        }
-
-        foreach ((array) ($query->joins ?? []) as $join) {
-            $wheres = is_array($join) ? ($join['wheres'] ?? []) : ($join->wheres ?? []);
-
-            $this->markUncertainInClauses((array) $wheres, $query, $tracked, $depth);
-
-            if ($this->queryDependencyUncertain) {
-                return;
-            }
-        }
-
-        foreach ((array) ($query->unions ?? []) as $union) {
-            $nested = is_array($union) ? ($union['query'] ?? null) : null;
-
-            if ($nested instanceof \Illuminate\Database\Eloquent\Builder) {
-                $nested = $nested->getQuery();
-            }
-
-            if ($nested instanceof \Illuminate\Database\Query\Builder) {
-                $this->markUncertainInQuery($nested, $tracked, $depth + 1);
-            }
-
-            if ($this->queryDependencyUncertain) {
-                return;
-            }
-        }
+    /**
+     * Whether a raw order SQL fragment is a non-deterministic random sort.
+     */
+    protected function isRandomOrderSql(string $sql): bool
+    {
+        return (stripos($sql, 'rand') !== false || stripos($sql, 'newid') !== false)
+            && (bool) preg_match('/\b(?:rand(?:om)?|newid)\s*\(/i', $sql);
     }
 
     /**
@@ -2160,14 +2465,18 @@ class CacheableBuilder extends Builder
 
             if (strtolower((string) ($clause['type'] ?? '')) === 'raw'
                 && is_string($clause['sql'] ?? null)
+                && stripos($clause['sql'], 'select') !== false
                 && preg_match('/\bselect\b/i', $clause['sql'])) {
                 $this->queryDependencyUncertain = true;
 
                 return;
             }
 
-            if ($this->containsSubqueryExpression($clause['value'] ?? null, $query)
-                || $this->containsSubqueryExpression($clause['values'] ?? null, $query)) {
+            if ((isset($clause['column']) && ! is_string($clause['column']) && $this->containsSubqueryExpression($clause['column'], $query))
+                || (isset($clause['value']) && ! is_scalar($clause['value']) && $this->containsSubqueryExpression($clause['value'], $query))
+                || (isset($clause['values']) && ! is_scalar($clause['values']) && $this->containsSubqueryExpression($clause['values'], $query))
+                || (isset($clause['first']) && ! is_string($clause['first']) && $this->containsSubqueryExpression($clause['first'], $query))
+                || (isset($clause['second']) && ! is_string($clause['second']) && $this->containsSubqueryExpression($clause['second'], $query))) {
                 $this->queryDependencyUncertain = true;
 
                 return;
@@ -2198,12 +2507,28 @@ class CacheableBuilder extends Builder
      */
     protected function containsSubqueryExpression($value, $query): bool
     {
-        if ($value instanceof \Illuminate\Database\Query\Expression) {
+        if (is_scalar($value) || $value === null) {
+            return false;
+        }
+
+        if ($value instanceof ExpressionContract) {
             return $this->rawSqlContainsSelect($value, $query);
         }
 
         if (is_array($value)) {
             foreach ($value as $item) {
+                if (is_scalar($item) || $item === null) {
+                    continue;
+                }
+
+                if ($item instanceof ExpressionContract) {
+                    if ($this->rawSqlContainsSelect($item, $query)) {
+                        return true;
+                    }
+
+                    continue;
+                }
+
                 if ($this->containsSubqueryExpression($item, $query)) {
                     return true;
                 }
@@ -2220,7 +2545,7 @@ class CacheableBuilder extends Builder
      */
     protected function rawSqlContainsSelect($value, $query): bool
     {
-        if ($value instanceof \Illuminate\Database\Query\Expression) {
+        if ($value instanceof ExpressionContract) {
             try {
                 $value = (string) $value->getValue($query->getGrammar());
             } catch (\Throwable $e) {
@@ -2228,7 +2553,9 @@ class CacheableBuilder extends Builder
             }
         }
 
-        return is_string($value) && (bool) preg_match('/\bselect\b/i', $value);
+        return is_string($value)
+            && stripos($value, 'select') !== false
+            && (bool) preg_match('/\bselect\b/i', $value);
     }
 
     /**
@@ -2240,8 +2567,19 @@ class CacheableBuilder extends Builder
      */
     protected function markUncertainForRawColumns($columns): void
     {
-        foreach ((array) $columns as $column) {
-            if ($this->rawSqlContainsSelect($column, $this->getQuery())) {
+        if ($columns === ['*'] || $columns === '*' || $columns === null) {
+            return;
+        }
+
+        $query = null;
+        $items = is_array($columns) ? $columns : [$columns];
+
+        foreach ($items as $column) {
+            if ($column === null || (is_string($column) && stripos($column, 'select') === false)) {
+                continue;
+            }
+
+            if ($this->rawSqlContainsSelect($column, $query ??= $this->getQuery())) {
                 $this->queryDependencyUncertain = true;
 
                 return;
@@ -2457,12 +2795,13 @@ class CacheableBuilder extends Builder
      *
      * @return array
      */
-    protected function getCacheTags()
+    protected function getCacheTags(?\Illuminate\Database\Query\Builder $base = null)
     {
+        $rootTable = $this->model->getTable();
         $tags = [
             'model_cache',
             get_class($this->model),
-            $this->model->getTable(),
+            $rootTable,
         ];
 
         // A key may not have been built yet (e.g. a manual tag flush). Resolve
@@ -2472,11 +2811,37 @@ class CacheableBuilder extends Builder
             $this->eagerDependenciesResolved = true;
         }
 
+        $base ??= $this->toBase();
+
+        if ($this->queryDependencyTables === []
+            && $this->eagerDependencyTables === []
+            && $this->eagerDependencyModels === []
+            && empty($base->joins)
+            && empty($base->unions)
+            && is_string($base->from)
+            && ! str_contains($rootTable, ' ')
+            && ! str_contains($rootTable, "\t")
+            && trim($base->from) === $rootTable) {
+            $hasNestedWhere = false;
+
+            foreach ((array) ($base->wheres ?? []) as $where) {
+                if (is_array($where) && isset($where['query'])) {
+                    $hasNestedWhere = true;
+
+                    break;
+                }
+            }
+
+            if (! $hasNestedWhere) {
+                return $tags;
+            }
+        }
+
         $tables = array_merge(
             $this->queryDependencyTables,
             $this->eagerDependencyTables,
             array_keys($this->eagerDependencyModels),
-            $this->collectQueryDependencyTables($this->toBase()),
+            $this->collectQueryDependencyTables($base),
         );
 
         $tables = array_values(array_unique(array_filter(
@@ -2641,7 +3006,7 @@ class CacheableBuilder extends Builder
             return preg_split('/\s+/', $table)[0];
         }
 
-        if ($table instanceof \Illuminate\Database\Query\Expression) {
+        if ($table instanceof ExpressionContract) {
             try {
                 $raw = (string) $table->getValue($query->getGrammar());
 

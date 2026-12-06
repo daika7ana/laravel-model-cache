@@ -4,11 +4,12 @@
 
 1. Is `HasCachedQueries` on the model?
 2. Is `model-cache.enabled` true?
-3. Is the query using `withoutCache()` or `remember(0)`, or is the model's `$cacheMinutes` set to `0`?
+3. Is the query using `withoutCache()` or `remember(0)` (or a negative TTL), or is the model's `$cacheMinutes` set to `0` or less?
 4. Is the store tag-capable (Redis, Memcached)? Tag-less stores (file, database) bypass caching entirely.
 5. Is a database transaction open on the query's connection? Reads inside a transaction bypass the cache.
 6. Does the query use `lockForUpdate()` / `sharedLock()`? Locked reads bypass the cache so the lock is actually taken.
 7. Does the query use `inRandomOrder()` (directly or inside an eager load)? Random-ordered reads bypass the cache so each call gets a fresh order.
+8. Does the query register a `beforeQuery()` callback? Such reads bypass the cache because the callback mutates the SQL after the key is built.
 
 ## Stale data
 

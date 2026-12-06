@@ -31,6 +31,7 @@ class Tag extends Model
 $post->tags()->attach([1, 2]);  // flushes Post cache
 $post->tags()->sync([2, 3]);    // flushes Post cache (only when something changed)
 $post->tags()->detach([1]);     // flushes Post cache
+$post->tags()->toggle([1, 2]);  // flushes Post cache once for the batched detach + attach
 
 // Eager-loaded queries are cached together with the parent:
 $posts = Post::with('tags')->where('published', true)->get(); // cached as one entry

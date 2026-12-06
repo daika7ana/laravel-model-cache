@@ -40,7 +40,7 @@ $post = Post::whereKey(1)->firstFromCache();
 
 ## Relationship invalidation (belongsToMany)
 
-Add `HasCachedRelationships` (or the combined `HasCacheableModel`). Pivot changes via `attach()`, `detach()`, `sync()`, `syncWithoutDetaching()`, and `updateExistingPivot()` flush the cache automatically:
+Add `HasCachedRelationships` (or the combined `HasCacheableModel`). Pivot changes via `attach()`, `detach()`, `sync()`, `syncWithoutDetaching()`, `toggle()`, and `updateExistingPivot()` flush the cache automatically:
 
 ```php
 use Daika7ana\LaravelModelCache\HasCacheableModel;

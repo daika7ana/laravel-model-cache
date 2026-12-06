@@ -8,14 +8,14 @@ With `HasCachedQueries` on a model, these calls read (and write) the cache:
 
 - `get()` — and everything built on it: `first()`, `find()`, `findOrFail()`, `firstOrFail()`, `chunk()` (per page), `simplePaginate()`
 - `count()`, `sum()`, `max()`, `min()`, `avg()` (and `average()`)
-- `exists()` (and `doesntExist()`, which reuses the cached `exists()` entry) — cached as a boolean, including `false`
+- `exists()` (and `doesntExist()`, `existsOr()`, `doesntExistOr()`, which reuse the cached `exists()` entry) — cached as a boolean, including `false`
 - `paginate()` — cached as a single key (count + items together)
 
 Aggregates are cached including a `null` result, so `max()`/`min()`/`avg()` on an empty set is served from cache as a hit rather than re-queried.
 
 Eager-loaded relationships are cached together with the parent query (`with('tags')` produces a distinct cache key). Global scopes are part of the query SQL and therefore of the key.
 
-Calls that never touch the cache: `withoutCache()` chains (including `getFromCache()`/`firstFromCache()`), `remember(0)`, `cursor()` (streams straight from the database, bypassing `get()`), `model-cache.enabled = false`, per-model `$cacheMinutes = 0`, and any cache failure (fail-open falls through to the database).
+Calls that never touch the cache: `withoutCache()` chains (including `getFromCache()`/`firstFromCache()`), `remember(0)` or a negative TTL, `cursor()` (streams straight from the database, bypassing `get()`), `model-cache.enabled = false`, per-model `$cacheMinutes` of `0` or less, and any cache failure (fail-open falls through to the database).
 
 ### Bypass conditions
 
@@ -24,6 +24,7 @@ Reads go straight to the database (no cache write, no cache read) when:
 - the resolved cache store does not support tags — it could never invalidate what it stored;
 - a database transaction is open on the query's connection (`transactionLevel() > 0`) — the matching flush is deferred to commit, so a cache hit would hide the transaction's own writes and an uncommitted result could be cached then rolled back;
 - the query uses `lockForUpdate()` / `sharedLock()` — a cache hit runs no SQL, so the row lock would never be acquired;
+- the query registers a `beforeQuery()` callback — the callback mutates the SQL after the key is built, so a cached entry could not match the query that actually runs;
 - the query uses `inRandomOrder()` (including inside an eager load) — caching would freeze one random ordering for the whole TTL, so every call re-queries. A seed does not help: it only stabilises MySQL's `RAND()`; other drivers ignore it.
 
 The other bypass conditions (raw expressions and opaque subqueries, unmapped `morphTo`, `afterQuery()` callbacks, unfingerprintable bindings) are listed under [Cache keys](#cache-keys).
@@ -34,20 +35,21 @@ All methods below are available on query chains (`Post::where(...)->method()`). 
 
 | Method | Behavior |
 |--------|----------|
-| `get($columns = ['*'])` | Cached collection; `cacheMinutes === 0` or disabled → plain query. |
+| `get($columns = ['*'])` | Cached collection; `cacheMinutes` of `0` or less, or disabled → plain query. |
 | `getFromCache($columns = ['*'])` | Explicit cached read (same as `get()` when caching is active). |
 | `firstFromCache($columns = ['*'])` | Explicit cached single result (`LIMIT 1`, distinct key from `get()`); returns model or `null`. |
-| `remember($minutes)` | Per-query TTL in minutes; `0` means do not cache. When caching is globally disabled it degrades to `withoutCache()`. |
+| `remember($minutes)` | Per-query TTL in minutes; `0` or a negative value means do not cache. When caching is globally disabled it degrades to `withoutCache()`. |
 | `withoutCache()` | Disables caching for this chain (sets `cacheMinutes = 0`). |
 | `paginateFromCache($perPage = null, $columns = ['*'], $pageName = 'page', $page = null, $total = null)` | Cached length-aware paginator. A non-null `$total` overrides the total count and changes the cache key. |
-| `countFromCache($columns = '*')` | Cached count (int). |
+| `countFromCache($columns = '*')` | Cached count (int); accepts a column, an array, or an `Expression`. |
 | `exists()` / `doesntExist()` | Cached boolean existence check; `false` is cached as a hit, and `doesntExist()` reuses the same entry. |
-| `sumFromCache($column)` / `maxFromCache($column)` / `minFromCache($column)` / `avgFromCache($column)` | Cached aggregates. |
+| `existsOr($callback)` / `doesntExistOr($callback)` | Run the callback only when the cached `exists()` check says so; the existence check itself is cached. |
+| `sumFromCache($column)` / `maxFromCache($column)` / `minFromCache($column)` / `avgFromCache($column)` | Cached aggregates; accept a column, an array, or an `Expression`. A raw subquery expression bypasses the cache. |
 | `getCacheKey($columns = ['*'])` | The cache key this chain would use (handy for debugging). |
 | `flushCache($columns = ['*'])` (alias `flushQueryCache`) | Flushes this exact query's key, then the model's tags. Callable in a chain: `Post::where('published', true)->flushCache()`. |
 | `touch($column = null)` | Override that flushes the cache; returns `int|false` like the vendor builder (use `$model->touch()` for the save-based variant). |
 
-`0` always means "do not cache". `remember(0)`, `withoutCache()`, or a model with `$cacheMinutes = 0` make `get()`, `getFromCache()`, `firstFromCache()`, `paginateFromCache()`, and the `*FromCache()` aggregates run against the database. An unset or `null` TTL falls back to `config('model-cache.cache_duration')`.
+`0` or a negative value always means "do not cache". `remember(0)`, `withoutCache()`, or a model with `$cacheMinutes` of `0` or less make `get()`, `getFromCache()`, `firstFromCache()`, `paginateFromCache()`, and the `*FromCache()` aggregates run against the database. An unset or `null` TTL falls back to `config('model-cache.cache_duration')`.
 
 ## Model methods
 
@@ -62,7 +64,7 @@ All methods below are available on query chains (`Post::where(...)->method()`). 
 
 | Property | Default | Effect |
 |----------|---------|--------|
-| `$cacheMinutes` | `null` → `config('model-cache.cache_duration')` | TTL in minutes. `0` disables caching for this model. When a model is eager-loaded or included through `withCount()`/`withSum()`/`withAvg()`/`withMin()`/`withMax()`/`withExists()`, its TTL also caps the root query's entry, and `0` on the related model disables caching for the root snapshot. Aggregates follow the same rule as `with()`: the shortest TTL across the root and every related model — eager loads and aggregates alike — wins. |
+| `$cacheMinutes` | `null` → `config('model-cache.cache_duration')` | TTL in minutes. `0` or a negative value disables caching for this model. When a model is eager-loaded or included through `withCount()`/`withSum()`/`withAvg()`/`withMin()`/`withMax()`/`withExists()`, its TTL also caps the root query's entry, and a non-positive value on the related model disables caching for the root snapshot. Aggregates follow the same rule as `with()`: the shortest TTL across the root and every related model — eager loads and aggregates alike — wins. |
 | `$cachePrefix` | `null` → `config('model-cache.cache_key_prefix')` | Cache key prefix. |
 | `$cacheLockSeconds` | `null` → `config('model-cache.cache_lock_seconds')` | Stampede lock duration (seconds). |
 
@@ -81,8 +83,9 @@ On a model with `HasCachedRelationships`, these flush the model cache — gated 
 - `attach()` — skips entirely (no flush) for an empty id list
 - `detach()` — flushes only when rows were actually detached
 - `sync()` / `syncWithoutDetaching()` — flushes only when pivot rows changed
+- `toggle()` — batches the detach and attach into a single flush; never flushes when nothing changed (e.g. `toggle([])`)
 - `updateExistingPivot()` — flushes only when a row was updated
-- `morphToMany()` / `morphedByMany()` follow the same rules: attach/detach/sync on a polymorphic pivot flush the parent, the related model and the pivot table's tag. A relation on a model **without** `HasCachedRelationships` keeps Laravel's plain `MorphToMany` and does not flush.
+- `morphToMany()` / `morphedByMany()` follow the same rules: attach/detach/sync/toggle on a polymorphic pivot flush the parent, the related model and the pivot table's tag. A relation on a model **without** `HasCachedRelationships` keeps Laravel's plain `MorphToMany` and does not flush.
 
 ### Legacy helper methods (optional)
 
