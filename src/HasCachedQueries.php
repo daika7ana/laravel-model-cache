@@ -148,13 +148,7 @@ trait HasCachedQueries
      */
     public static function deferFlushUntilCommit(Connection $connection, \Closure $flush): bool
     {
-        if ($connection->transactionLevel() > 0) {
-            $connection->afterCommit($flush);
-
-            return true;
-        }
-
-        return (bool) $flush();
+        return CacheFlushDeferrer::deferUntilCommit($connection, $flush);
     }
 
     /**

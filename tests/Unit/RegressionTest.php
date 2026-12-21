@@ -12,6 +12,7 @@ use Daika7ana\LaravelModelCache\HasCachedRelationships;
 use Daika7ana\LaravelModelCache\ModelCacheDebugger;
 use Daika7ana\LaravelModelCache\Tests\Fixtures\Models\Post;
 use Daika7ana\LaravelModelCache\Tests\Fixtures\Models\PostWithRelationships;
+use Daika7ana\LaravelModelCache\Tests\Fixtures\Models\Tag;
 use Daika7ana\LaravelModelCache\Tests\Fixtures\RecorderLogger;
 use Daika7ana\LaravelModelCache\Tests\TestCase;
 
@@ -523,7 +524,7 @@ class RegressionTest extends TestCase
     {
         // Reset the once-per-class warning latch so this test is independent.
         $warned = new \ReflectionProperty(Post::class, 'warnedMissingTags');
-        $warned->setValue(false);
+        $warned->setValue(null, false);
 
         // A concrete Repository mock (supportsTags is a real method) whose
         // tags()->flush() throws. CacheStoreResolver calls store() first.
@@ -626,6 +627,40 @@ class RegressionTest extends TestCase
         } finally {
             $lock->release();
         }
+    }
+
+    #[Test]
+    public function flush_paths_do_not_emit_php_deprecations()
+    {
+        $deprecations = [];
+
+        set_error_handler(static function (int $severity, string $message) use (&$deprecations): bool {
+            if (in_array($severity, [E_DEPRECATED, E_USER_DEPRECATED], true)) {
+                $deprecations[] = $message;
+
+                return true;
+            }
+
+            return false;
+        });
+
+        try {
+            Post::create(['title' => 'A', 'content' => 'c', 'published' => true]);
+            Post::where('published', true)->update(['title' => 'B']);
+            Post::query()->flushQueryCache();
+
+            $post = PostWithRelationships::create(['title' => 'P', 'content' => 'c', 'published' => true]);
+            $tag = Tag::create(['name' => 'php85']);
+            $post->tags()->attach($tag->id);
+            $post->tags()->detach($tag->id);
+
+            Post::flushModelCache();
+            Post::deferFlushUntilCommit($post->getConnection(), static fn() => true);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $deprecations);
     }
 
     // ========== 5. Debug mode gating ==========

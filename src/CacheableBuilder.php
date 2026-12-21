@@ -292,7 +292,7 @@ class CacheableBuilder extends Builder
         // The deferred callback must flush directly: the testing transactions manager
         // runs afterCommit() callbacks immediately while its wrapping transaction is
         // still open, so re-entering flushQueryCache() here would recurse forever.
-        return HasCachedQueries::deferFlushUntilCommit(
+        return CacheFlushDeferrer::deferUntilCommit(
             $connection,
             fn() => $this->performQueryCacheFlush($columns),
         );
@@ -1451,7 +1451,7 @@ class CacheableBuilder extends Builder
             }
         };
 
-        HasCachedQueries::deferFlushUntilCommit($connection, $flush);
+        CacheFlushDeferrer::deferUntilCommit($connection, $flush);
     }
 
     /**

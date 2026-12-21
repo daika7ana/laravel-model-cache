@@ -165,7 +165,7 @@ trait FlushesPivotCache
             ModelCacheDebugger::ifEnabled()?->info("Cache flushed after {$operation} operation for model: " . get_class($this->parent));
         };
 
-        HasCachedQueries::deferFlushUntilCommit($connection, $flush);
+        CacheFlushDeferrer::deferUntilCommit($connection, $flush);
     }
 
     /**
