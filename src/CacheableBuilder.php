@@ -8,6 +8,10 @@ use Illuminate\Contracts\Database\Query\Expression as ExpressionContract;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 
+/**
+ * @template TModel of \Illuminate\Database\Eloquent\Model
+ * @extends Builder<TModel>
+ */
 class CacheableBuilder extends Builder
 {
     /**
