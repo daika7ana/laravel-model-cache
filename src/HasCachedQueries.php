@@ -37,7 +37,7 @@ trait HasCachedQueries
      * Create a new Eloquent query builder for the model.
      *
      * @param  Builder  $query
-     * @return CacheableBuilder
+     * @return CacheableBuilder<static>
      */
     public function newEloquentBuilder($query)
     {
