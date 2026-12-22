@@ -4,6 +4,8 @@ All notable changes to `laravel-model-cache` will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-22
+
 ### Fixed
 - Stopped calling `HasCachedQueries::deferFlushUntilCommit()` statically on the trait from `CacheableBuilder` and `FlushesPivotCache` by routing transaction deferral through the concrete `CacheFlushDeferrer::deferUntilCommit()` helper (eliminating PHP 8.1+/8.5 `E_DEPRECATED` warnings on every model and pivot write). `HasCachedQueries::deferFlushUntilCommit()` remains as a delegating wrapper for backward compatibility.
 - Annotated `CacheableBuilder` as generic over its model and `HasCachedQueries::newEloquentBuilder()` as returning `CacheableBuilder<static>`, so Larastan resolves model scopes on the builder instead of reporting undefined-method errors.
